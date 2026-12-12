@@ -1,5 +1,10 @@
 # Async ERC-7540 Vault
 
+[![tests](https://github.com/Solodev19/erc7540-async-vault/actions/workflows/test.yml/badge.svg)](https://github.com/Solodev19/erc7540-async-vault/actions/workflows/test.yml)
+[![Solidity](https://img.shields.io/badge/Solidity-0.8.26-363636?logo=solidity&logoColor=white)](https://soliditylang.org)
+[![Foundry](https://img.shields.io/badge/Built%20with-Foundry-000000)](https://book.getfoundry.sh/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](./LICENSE)
+
 A fully asynchronous tokenized vault implementing **ERC-7540** on top of **ERC-4626**, with
 **ERC-7575** share-token support and **ERC-165** interface detection.
 
@@ -253,7 +258,7 @@ The hardening suite adds:
 - a stateful invariant suite (100 runs × 50 calls per run) asserting solvency, global/per-actor
   pending and reserve reconciliation, and that the vault's escrowed share balance is exact.
 
-See [`../AUDIT.md`](../AUDIT.md) for the full review.
+See [`AUDIT.md`](./AUDIT.md) for the full review.
 
 ---
 
@@ -296,7 +301,7 @@ forge script script/Deploy.s.sol:Deploy \
 - **Fee-on-transfer assets.** Only received amounts are credited; a token that rebases down or
   blacklists accounts can still break solvency assumptions.
 - **Not audited.** Do not use with real funds without a professional review. An internal review
-  and hardening pass is documented in [`../AUDIT.md`](../AUDIT.md).
+  and hardening pass is documented in [`AUDIT.md`](./AUDIT.md).
 
 ---
 
