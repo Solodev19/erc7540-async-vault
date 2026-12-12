@@ -289,7 +289,7 @@ contract AsyncERC7540VaultTest is Test {
         vault.reportYield(ONE);
     }
 
-    function testSupportsInterfaceAndShare() public {
+    function testSupportsInterfaceAndShare() public view {
         assertTrue(vault.supportsInterface(0x01ffc9a7), "ERC-165");
         assertTrue(vault.supportsInterface(0x2f865bd9), "ERC-4626");
         assertTrue(vault.supportsInterface(0xe3bc4e65), "ERC-7540 operators");

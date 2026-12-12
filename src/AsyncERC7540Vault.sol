@@ -90,6 +90,10 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
 
     event RedeemFulfilled(address indexed controller, uint256 shares, uint256 assets);
 
+    event DepositRequestCancelled(address indexed controller, uint256 assets);
+
+    event RedeemRequestCancelled(address indexed controller, uint256 shares);
+
     event YieldReported(address indexed reporter, uint256 assets);
 
     event ManagerUpdated(address indexed previousManager, address indexed newManager);
@@ -142,11 +146,15 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
     }
 
     /// @notice Moves assets into the vault and increases the share price.
-    /// @dev The manager must approve this vault for `assets`.
-    function reportYield(uint256 assets) external onlyManager nonReentrant {
+    /// @dev The manager must approve this vault for `assets`. Only the amount actually
+    ///      received is credited, so fee-on-transfer assets cannot inflate NAV.
+    function reportYield(uint256 assets) external nonReentrant onlyManager {
         if (assets == 0) revert ZeroAmount();
+        uint256 balanceBefore = underlying.balanceOf(address(this));
         underlying.safeTransferFrom(msg.sender, address(this), assets);
-        emit YieldReported(msg.sender, assets);
+        uint256 received = underlying.balanceOf(address(this)) - balanceBefore;
+        if (received == 0) revert ZeroAmount();
+        emit YieldReported(msg.sender, received);
     }
 
     // ---------------------------------------------------------------------
@@ -154,6 +162,7 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
     // ---------------------------------------------------------------------
 
     /// @dev Assets are pulled immediately from `owner` and held by the vault until fulfillment.
+    ///      Only the amount actually received is credited (safe for fee-on-transfer assets).
     function requestDeposit(uint256 assets, address controller, address owner)
         external
         nonReentrant
@@ -163,12 +172,15 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         if (controller == address(0) || owner == address(0)) revert ZeroAddress();
         if (owner != msg.sender && !isOperator[owner][msg.sender]) revert Unauthorized();
 
+        uint256 balanceBefore = underlying.balanceOf(address(this));
         underlying.safeTransferFrom(owner, address(this), assets);
+        uint256 received = underlying.balanceOf(address(this)) - balanceBefore;
+        if (received == 0) revert ZeroAmount();
 
-        pendingDepositAssets[controller] += assets;
-        totalPendingDepositAssets += assets;
+        pendingDepositAssets[controller] += received;
+        totalPendingDepositAssets += received;
 
-        emit DepositRequest(controller, owner, REQUEST_ID, msg.sender, assets);
+        emit DepositRequest(controller, owner, REQUEST_ID, msg.sender, received);
         return REQUEST_ID;
     }
 
@@ -225,12 +237,44 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
     }
 
     // ---------------------------------------------------------------------
+    // Request cancellation
+    // ---------------------------------------------------------------------
+
+    /// @notice Cancels a still-pending deposit request and returns the assets to the controller.
+    /// @dev Prevents assets from being locked forever if a request is never fulfilled
+    ///      (for example dust below the share granularity). Controller or operator only.
+    function cancelDepositRequest(address controller) external nonReentrant returns (uint256 assets) {
+        _requireController(controller, msg.sender);
+        assets = pendingDepositAssets[controller];
+        if (assets == 0) revert ZeroAmount();
+
+        pendingDepositAssets[controller] = 0;
+        totalPendingDepositAssets -= assets;
+
+        underlying.safeTransfer(controller, assets);
+        emit DepositRequestCancelled(controller, assets);
+    }
+
+    /// @notice Cancels a still-pending redeem request and returns the shares to the controller.
+    /// @dev Controller or operator only.
+    function cancelRedeemRequest(address controller) external nonReentrant returns (uint256 shares) {
+        _requireController(controller, msg.sender);
+        shares = pendingRedeemShares[controller];
+        if (shares == 0) revert ZeroAmount();
+
+        pendingRedeemShares[controller] = 0;
+
+        _transfer(address(this), controller, shares);
+        emit RedeemRequestCancelled(controller, shares);
+    }
+
+    // ---------------------------------------------------------------------
     // Request fulfillment (manager)
     // ---------------------------------------------------------------------
 
     /// @notice Converts pending deposit requests into claimable deposits.
     /// @dev Shares are minted to the vault itself and transferred to receivers at claim time.
-    function fulfillDeposits(address[] calldata controllers) external onlyManager nonReentrant {
+    function fulfillDeposits(address[] calldata controllers) external nonReentrant onlyManager {
         uint256 length = controllers.length;
         for (uint256 i; i < length; ++i) {
             address controller = controllers[i];
@@ -238,7 +282,9 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
             if (assets == 0) continue;
 
             uint256 shares = _convertToShares(assets, Math.Rounding.Floor);
-            if (shares == 0) revert ZeroShares();
+            // Dust too small to mint a share is left pending instead of reverting the
+            // whole batch; the controller can reclaim it via cancelDepositRequest.
+            if (shares == 0) continue;
 
             pendingDepositAssets[controller] = 0;
             totalPendingDepositAssets -= assets;
@@ -255,7 +301,7 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
     /// @notice Converts pending redemption requests into claimable redemptions.
     /// @dev The current exchange rate is locked, the vault-held shares are burned, and
     ///      the corresponding assets are reserved for the controller.
-    function fulfillRedeems(address[] calldata controllers) external onlyManager nonReentrant {
+    function fulfillRedeems(address[] calldata controllers) external nonReentrant onlyManager {
         uint256 length = controllers.length;
         for (uint256 i; i < length; ++i) {
             address controller = controllers[i];
@@ -263,9 +309,11 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
             if (shares == 0) continue;
 
             uint256 assets = _convertToAssets(shares, Math.Rounding.Floor);
-            if (assets == 0) revert ZeroAssets();
+            // Nothing to redeem yet (e.g. NAV is zero or dust); leave it pending so the
+            // controller can cancel instead of bricking the entire batch.
+            if (assets == 0) continue;
 
-            uint256 available = underlying.balanceOf(address(this)) - totalPendingDepositAssets - redeemReserves;
+            uint256 available = totalAssets();
             if (assets > available) revert InsufficientLiquidity();
 
             pendingRedeemShares[controller] = 0;
@@ -316,6 +364,7 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         returns (uint256 shares)
     {
         if (assets == 0) revert ZeroAmount();
+        if (receiver == address(0)) revert ZeroAddress();
         _requireController(controller, msg.sender);
 
         uint256 claimAssets = claimableRedeemAssets[controller];
@@ -324,6 +373,9 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         uint256 claimShares = claimableRedeemShares[controller];
         shares = assets == claimAssets ? claimShares : Math.mulDiv(assets, claimShares, claimAssets, Math.Rounding.Ceil);
         if (shares == 0) revert ZeroShares();
+        // Rounding may consume every share ticket for slightly less than the full asset
+        // claim; promote to a full claim so no assets are left stranded in reserves.
+        if (shares == claimShares) assets = claimAssets;
 
         claimableRedeemAssets[controller] = claimAssets - assets;
         claimableRedeemShares[controller] = claimShares - shares;
@@ -343,6 +395,7 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         returns (uint256 assets)
     {
         if (shares == 0) revert ZeroAmount();
+        if (receiver == address(0)) revert ZeroAddress();
         _requireController(controller, msg.sender);
 
         uint256 claimShares = claimableRedeemShares[controller];
@@ -463,6 +516,9 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         uint256 claimAssets = claimableDepositAssets[controller];
         assets = shares == claimShares ? claimAssets : Math.mulDiv(shares, claimAssets, claimShares, Math.Rounding.Ceil);
         if (assets == 0) revert ZeroAssets();
+        // Ceiling can consume the last asset for fewer than all shares; promote to a full
+        // claim so no deposit shares are stranded without asset backing.
+        if (assets == claimAssets) shares = claimShares;
 
         claimableDepositShares[controller] = claimShares - shares;
         claimableDepositAssets[controller] = claimAssets - assets;

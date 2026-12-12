@@ -100,7 +100,21 @@ function requestRedeem(uint256 shares, address controller, address owner) extern
 
 - `owner` must be `msg.sender` or an approved operator.
 - For redeems, if the caller is not the owner and not an operator, an ERC-20 allowance is spent.
+- Only the amount actually received is credited, so fee-on-transfer assets cannot inflate the
+  pending ledger.
 - Emits `DepositRequest` / `RedeemRequest`.
+
+### Cancellation
+
+```solidity
+function cancelDepositRequest(address controller) external returns (uint256 assets);
+function cancelRedeemRequest(address controller) external returns (uint256 shares);
+```
+
+Controller- or operator-only. Cancels an unfulfilled request, refunds the pending assets or
+shares to the controller, and emits `DepositRequestCancelled` / `RedeemRequestCancelled`. This
+is the escape hatch for requests the manager never fulfills (including dust that cannot be
+converted to shares/assets).
 
 ### Claims (ERC-4626 + ERC-7540 overloads)
 
@@ -149,7 +163,9 @@ function fulfillRedeems(address[] calldata controllers) external;  // burns escr
 function reportYield(uint256 assets) external;                    // pulls assets in, raising NAV
 ```
 
-Only the `manager`, the `owner`, may call these.
+Only the `manager`, the `owner`, may call these. Batch fulfillment skips a controller whose
+request rounds to zero shares/assets instead of reverting the whole batch; skipped dust stays
+pending and can be cancelled. `reportYield` credits only the amount actually received.
 
 ### Events
 
@@ -160,6 +176,8 @@ event OperatorSet(address indexed controller, address indexed operator, bool app
 event DepositFulfilled(address indexed controller, uint256 assets, uint256 shares);
 event RedeemFulfilled(address indexed controller, uint256 shares, uint256 assets);
 event YieldReported(address indexed reporter, uint256 assets);
+event DepositRequestCancelled(address indexed controller, uint256 assets);
+event RedeemRequestCancelled(address indexed controller, uint256 shares);
 event ManagerUpdated(address indexed previousManager, address indexed newManager);
 ```
 
@@ -205,7 +223,9 @@ Result on the reference environment:
 
 ```text
 Ran 17 tests for test/AsyncERC7540Vault.t.sol
-17 passed; 0 failed; 0 skipped
+Ran 11 tests for test/VaultHardening.t.sol
+Ran  1 invariant suite (100 runs × 50 calls)
+29 passing; 0 failed; 0 skipped
 ```
 
 Coverage highlights:
@@ -222,6 +242,18 @@ Coverage highlights:
 - over-claim and unauthorized-claim reverts;
 - ERC-165 interface IDs and ERC-7575 `share()`;
 - a 256-run fuzz test of the full deposit → redeem round trip.
+
+The hardening suite adds:
+
+- cancellation by controller and operator, unauthorized-cancel revert, and cancel-with-nothing
+  pending;
+- batch fulfillment skipping dust without reverting, with the dust later reclaimed;
+- fee-on-transfer accounting for both deposits and reported yield;
+- 256-run fuzz tests of partial deposit and redeem claims proving both ledgers always clear;
+- a stateful invariant suite (100 runs × 50 calls per run) asserting solvency, global/per-actor
+  pending and reserve reconciliation, and that the vault's escrowed share balance is exact.
+
+See [`../AUDIT.md`](../AUDIT.md) for the full review.
 
 ---
 
@@ -259,8 +291,12 @@ forge script script/Deploy.s.sol:Deploy \
   request structs keyed by `requestId`.
 - **No pause / emergency mode.** Add `Pausable` and a guarded recovery path if needed.
 - **Rounding.** Deposits round shares down, redemptions round assets down; the virtual share
-  offset protects the vault from inflation attacks. Dust can remain in the vault.
-- **Not audited.** Do not use with real funds without a professional review.
+  offset protects the vault from inflation attacks. Partial claims promote to a full claim when
+  rounding would otherwise strand a ledger. Dust can remain in the vault and is cancellable.
+- **Fee-on-transfer assets.** Only received amounts are credited; a token that rebases down or
+  blacklists accounts can still break solvency assumptions.
+- **Not audited.** Do not use with real funds without a professional review. An internal review
+  and hardening pass is documented in [`../AUDIT.md`](../AUDIT.md).
 
 ---
 
@@ -274,6 +310,8 @@ erc7540-async-vault/
 │   └── AsyncERC7540Vault.sol
 ├── test/
 │   ├── AsyncERC7540Vault.t.sol
+│   ├── VaultHardening.t.sol
+│   ├── VaultInvariant.t.sol
 │   └── mocks/MockERC20.sol
 └── script/
     └── Deploy.s.sol
