@@ -6,6 +6,7 @@ import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import { ERC4626 } from "@openzeppelin/contracts/token/ERC20/extensions/ERC4626.sol";
 import { SafeERC20 } from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
+import { Ownable2Step } from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 
@@ -18,7 +19,7 @@ import { Math } from "@openzeppelin/contracts/utils/math/Math.sol";
 ///      Lifecycle:
 ///      deposit:  requestDeposit -> (manager) fulfillDeposits -> deposit/mint claim
 ///      redeem:   requestRedeem  -> (manager) fulfillRedeems  -> redeem/withdraw claim
-contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
+contract AsyncERC7540Vault is ERC4626, Ownable2Step, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     // ---------------------------------------------------------------------
@@ -173,6 +174,9 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         if (owner != msg.sender && !isOperator[owner][msg.sender]) revert Unauthorized();
 
         uint256 balanceBefore = underlying.balanceOf(address(this));
+        // ERC-7540 requires an explicit `owner`; authorization is checked above and the
+        // ERC-20 allowance is spent by `safeTransferFrom`.
+        // forge-lint: disable-next-line(arbitrary-send-erc20)
         underlying.safeTransferFrom(owner, address(this), assets);
         uint256 received = underlying.balanceOf(address(this)) - balanceBefore;
         if (received == 0) revert ZeroAmount();
@@ -247,6 +251,9 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         _requireController(controller, msg.sender);
         assets = pendingDepositAssets[controller];
         if (assets == 0) revert ZeroAmount();
+        // An external loss can leave the vault short; fail with a clear error instead of
+        // bubbling up an opaque ERC-20 balance error.
+        if (assets > underlying.balanceOf(address(this))) revert InsufficientLiquidity();
 
         pendingDepositAssets[controller] = 0;
         totalPendingDepositAssets -= assets;
@@ -274,57 +281,89 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
 
     /// @notice Converts pending deposit requests into claimable deposits.
     /// @dev Shares are minted to the vault itself and transferred to receivers at claim time.
+    ///      While the vault has an uncovered deficit, deposits are left pending instead of
+    ///      being minted at a zero NAV: pending assets stay cancellable, and the manager can
+    ///      recapitalize with `reportYield` before fulfilling.
     function fulfillDeposits(address[] calldata controllers) external nonReentrant onlyManager {
+        if (navShortfall() != 0) return;
+
+        // Cache NAV and supply once, then update them locally as deposits are converted.
+        // This is identical to `_convertToShares` per iteration without an external
+        // `balanceOf` call inside the loop.
+        uint256 nav = totalAssets();
+        uint256 supply = totalSupply();
+        uint256 offset = 10 ** _decimalsOffset();
+        uint256 pendingTotal = totalPendingDepositAssets;
+
         uint256 length = controllers.length;
         for (uint256 i; i < length; ++i) {
             address controller = controllers[i];
             uint256 assets = pendingDepositAssets[controller];
             if (assets == 0) continue;
 
-            uint256 shares = _convertToShares(assets, Math.Rounding.Floor);
+            uint256 shares = Math.mulDiv(assets, supply + offset, nav + 1, Math.Rounding.Floor);
             // Dust too small to mint a share is left pending instead of reverting the
             // whole batch; the controller can reclaim it via cancelDepositRequest.
             if (shares == 0) continue;
 
             pendingDepositAssets[controller] = 0;
-            totalPendingDepositAssets -= assets;
+            pendingTotal -= assets;
 
             claimableDepositAssets[controller] += assets;
             claimableDepositShares[controller] += shares;
 
             _mint(address(this), shares);
 
+            nav += assets;
+            supply += shares;
+
             emit DepositFulfilled(controller, assets, shares);
         }
+
+        totalPendingDepositAssets = pendingTotal;
     }
 
     /// @notice Converts pending redemption requests into claimable redemptions.
     /// @dev The current exchange rate is locked, the vault-held shares are burned, and
     ///      the corresponding assets are reserved for the controller.
     function fulfillRedeems(address[] calldata controllers) external nonReentrant onlyManager {
+        // Cache NAV and supply once, then update them locally as claims are reserved. This
+        // keeps the conversion identical to `_convertToAssets` per iteration without an
+        // external `balanceOf` call inside the loop.
+        uint256 nav = totalAssets();
+        uint256 supply = totalSupply();
+        uint256 offset = 10 ** _decimalsOffset();
+        uint256 reserves = redeemReserves;
+
         uint256 length = controllers.length;
         for (uint256 i; i < length; ++i) {
             address controller = controllers[i];
             uint256 shares = pendingRedeemShares[controller];
             if (shares == 0) continue;
 
-            uint256 assets = _convertToAssets(shares, Math.Rounding.Floor);
+            uint256 assets = Math.mulDiv(shares, nav + 1, supply + offset, Math.Rounding.Floor);
             // Nothing to redeem yet (e.g. NAV is zero or dust); leave it pending so the
             // controller can cancel instead of bricking the entire batch.
             if (assets == 0) continue;
 
-            uint256 available = totalAssets();
-            if (assets > available) revert InsufficientLiquidity();
+            // Defensive only: shares are bounded by totalSupply, so `assets` cannot exceed
+            // NAV. Skip instead of reverting the whole batch if an invariant ever breaks.
+            if (assets > nav) continue;
 
             pendingRedeemShares[controller] = 0;
             _burn(address(this), shares);
 
             claimableRedeemShares[controller] += shares;
             claimableRedeemAssets[controller] += assets;
-            redeemReserves += assets;
+            reserves += assets;
+
+            nav -= assets;
+            supply -= shares;
 
             emit RedeemFulfilled(controller, shares, assets);
         }
+
+        redeemReserves = reserves;
     }
 
     // ---------------------------------------------------------------------
@@ -377,6 +416,8 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         // claim; promote to a full claim so no assets are left stranded in reserves.
         if (shares == claimShares) assets = claimAssets;
 
+        if (assets > _redemptionLiquidity()) revert InsufficientLiquidity();
+
         claimableRedeemAssets[controller] = claimAssets - assets;
         claimableRedeemShares[controller] = claimShares - shares;
         redeemReserves -= assets;
@@ -405,6 +446,8 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         assets =
             shares == claimShares ? claimAssets : Math.mulDiv(shares, claimAssets, claimShares, Math.Rounding.Floor);
         if (assets == 0) revert ZeroAssets();
+
+        if (assets > _redemptionLiquidity()) revert InsufficientLiquidity();
 
         claimableRedeemShares[controller] = claimShares - shares;
         claimableRedeemAssets[controller] = claimAssets - assets;
@@ -444,6 +487,15 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         return liabilities > balance ? liabilities - balance : 0;
     }
 
+    /// @dev Assets that may be paid to fulfilled redeemers without touching pending
+    ///      deposits. Pending deposit assets are held in custody and must remain claimable
+    ///      even when an external loss has undercollateralized the redemption reserves.
+    function _redemptionLiquidity() internal view returns (uint256) {
+        uint256 balance = underlying.balanceOf(address(this));
+        uint256 pending = totalPendingDepositAssets;
+        return balance > pending ? balance - pending : 0;
+    }
+
     function maxDeposit(address receiver) public view override returns (uint256) {
         return claimableDepositAssets[receiver];
     }
@@ -452,12 +504,26 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
         return claimableDepositShares[receiver];
     }
 
+    /// @dev Cap the nominal claim at the assets actually available to redeemers, so the
+    ///      view stays truthful if an external loss has undercollateralized the reserves.
     function maxWithdraw(address controller) public view override returns (uint256) {
-        return claimableRedeemAssets[controller];
+        uint256 claimable = claimableRedeemAssets[controller];
+        uint256 liquidity = _redemptionLiquidity();
+        return claimable < liquidity ? claimable : liquidity;
     }
 
+    /// @dev If reserves are undercollateralized, only the share ticket backed by the current
+    ///      redemption liquidity is redeemable. Rounding down keeps
+    ///      `redeem(maxRedeem(...))` inside the available liquidity.
     function maxRedeem(address controller) public view override returns (uint256) {
-        return claimableRedeemShares[controller];
+        uint256 claimShares = claimableRedeemShares[controller];
+        if (claimShares == 0) return 0;
+
+        uint256 claimAssets = claimableRedeemAssets[controller];
+        uint256 liquidity = _redemptionLiquidity();
+        if (claimAssets <= liquidity) return claimShares;
+
+        return Math.mulDiv(liquidity, claimShares, claimAssets, Math.Rounding.Floor);
     }
 
     // ERC-7540 requires these previews to revert because the claim rate is not

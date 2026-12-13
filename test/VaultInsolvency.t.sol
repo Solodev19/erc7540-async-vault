@@ -104,12 +104,21 @@ contract AsyncERC7540VaultInsolvencyTest is Test {
         assertEq(vault.claimableRedeemShares(alice), claimableSharesBefore, "no new claim ticket");
         assertEq(vault.claimableRedeemAssets(alice), claimableAssetsBefore, "no assets reserved");
 
-        // Deposits can still be fulfilled. At NAV zero this is a recapitalization: the
-        // incoming assets first cover the deficit, then back the new shares.
+        // Deposit fulfillment is deferred while insolvent: no shares are minted at zero NAV,
+        // and the assets stay pending so the controller can cancel.
         vm.prank(manager);
         vault.fulfillDeposits(_single(bob));
-        assertGt(vault.claimableDepositShares(bob), 0, "deposit fulfilled");
-        assertEq(vault.navShortfall(), 0, "deficit covered by the deposit");
+        assertEq(vault.pendingDepositAssets(bob), pending, "deposit stays pending");
+        assertEq(vault.claimableDepositShares(bob), 0, "no shares minted");
+        assertEq(vault.navShortfall(), 1, "still insolvent");
+
+        // After recapitalization, fulfillment works normally.
+        vm.prank(manager);
+        vault.reportYield(navBefore + 1);
+        vm.prank(manager);
+        vault.fulfillDeposits(_single(bob));
+        assertGt(vault.claimableDepositShares(bob), 0, "fulfilled after recapitalization");
+        assertEq(vault.navShortfall(), 0, "solvent");
     }
 
     function testPendingDepositRemainsCancellableDuringShortfall() public {
@@ -130,6 +139,67 @@ contract AsyncERC7540VaultInsolvencyTest is Test {
 
         assertEq(vault.navShortfall(), 0, "solvent again");
         assertEq(vault.totalAssets(), navBefore, "original NAV restored");
+    }
+
+    // ---------------------------------------------------------------------
+    // Insolvency cannot raid pending deposit custody
+    // ---------------------------------------------------------------------
+
+    function testInsolvencyCannotConsumePendingDepositAssets() public {
+        // Leave only half of the redemption reserves funded. The other half of the loss
+        // must be borne by redeemers, not by Bob's pending deposit.
+        uint256 liquidity = reserves / 2;
+        _setVaultBalance(pending + liquidity);
+
+        assertEq(vault.navShortfall(), reserves - liquidity, "reserve deficit");
+        assertEq(vault.maxWithdraw(alice), liquidity, "maxWithdraw capped at reserve liquidity");
+        assertEq(vault.maxRedeem(alice), _sharesFor(liquidity), "maxRedeem capped");
+
+        vm.prank(alice);
+        vault.withdraw(liquidity, alice, alice);
+
+        // Every remaining asset belongs to Bob's pending deposit.
+        assertEq(vault.maxWithdraw(alice), 0, "no liquidity left for redeemers");
+        vm.prank(alice);
+        vm.expectRevert(AsyncERC7540Vault.InsufficientLiquidity.selector);
+        vault.withdraw(1, alice, alice);
+
+        uint256 before = asset.balanceOf(bob);
+        vm.prank(bob);
+        vault.cancelDepositRequest(bob);
+        assertEq(asset.balanceOf(bob) - before, pending, "pending deposit fully protected");
+    }
+
+    function testMaxRedeemIsRedeemableAfterLoss() public {
+        uint256 liquidity = reserves / 3;
+        _setVaultBalance(pending + liquidity);
+
+        uint256 maxShares = vault.maxRedeem(alice);
+        assertGt(maxShares, 0, "some shares redeemable");
+
+        uint256 before = asset.balanceOf(alice);
+        vm.prank(alice);
+        uint256 assets = vault.redeem(maxShares, alice, alice);
+
+        assertEq(asset.balanceOf(alice) - before, assets, "assets received");
+        assertLe(assets, liquidity, "paid from reserve liquidity only");
+        assertEq(vault.maxWithdraw(alice), liquidity - assets, "remaining liquidity");
+    }
+
+    function testCancelDepositRevertsWithClearErrorWhenCustodyIsShort() public {
+        _setVaultBalance(pending - 1);
+
+        vm.prank(bob);
+        vm.expectRevert(AsyncERC7540Vault.InsufficientLiquidity.selector);
+        vault.cancelDepositRequest(bob);
+    }
+
+    function testWithdrawRevertsWithClearErrorWhenReservesAreUnfunded() public {
+        _setVaultBalance(pending);
+
+        vm.prank(alice);
+        vm.expectRevert(AsyncERC7540Vault.InsufficientLiquidity.selector);
+        vault.withdraw(1, alice, alice);
     }
 
     // ---------------------------------------------------------------------
@@ -185,5 +255,12 @@ contract AsyncERC7540VaultInsolvencyTest is Test {
     function _single(address account) internal pure returns (address[] memory accounts) {
         accounts = new address[](1);
         accounts[0] = account;
+    }
+
+    /// @dev Share ticket backing `assets` at the locked redemption rate.
+    function _sharesFor(uint256 assets) internal view returns (uint256) {
+        uint256 claimShares = vault.claimableRedeemShares(alice);
+        uint256 claimAssets = vault.claimableRedeemAssets(alice);
+        return claimAssets == 0 ? 0 : assets * claimShares / claimAssets;
     }
 }

@@ -4,6 +4,7 @@ pragma solidity 0.8.26;
 import { Test } from "forge-std/Test.sol";
 import { IERC20 } from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import { ERC20 } from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import { Ownable } from "@openzeppelin/contracts/access/Ownable.sol";
 import { AsyncERC7540Vault } from "../src/AsyncERC7540Vault.sol";
 import { MockERC20 } from "./mocks/MockERC20.sol";
 
@@ -54,6 +55,35 @@ contract AsyncERC7540VaultHardeningTest is Test {
         _fundAndApprove(alice, 1_000_000 * ONE);
         _fundAndApprove(bob, 1_000_000 * ONE);
         _fundAndApprove(manager, 1_000_000 * ONE);
+    }
+
+    // ---------------------------------------------------------------------
+    // Ownership
+    // ---------------------------------------------------------------------
+
+    function testOwnershipTransferIsTwoStep() public {
+        address newOwner = makeAddr("newOwner");
+
+        vault.transferOwnership(newOwner);
+        assertEq(vault.owner(), address(this), "old owner retains control");
+        assertEq(vault.pendingOwner(), newOwner, "pending owner recorded");
+
+        vm.prank(newOwner);
+        vault.acceptOwnership();
+
+        assertEq(vault.owner(), newOwner, "ownership moved");
+        assertEq(vault.pendingOwner(), address(0), "pending owner cleared");
+    }
+
+    function testOnlyPendingOwnerCanAcceptOwnership() public {
+        address newOwner = makeAddr("newOwner");
+        vault.transferOwnership(newOwner);
+
+        vm.prank(bob);
+        vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, bob));
+        vault.acceptOwnership();
+
+        assertEq(vault.owner(), address(this), "ownership unchanged");
     }
 
     // ---------------------------------------------------------------------
@@ -157,6 +187,73 @@ contract AsyncERC7540VaultHardeningTest is Test {
 
         assertEq(vault.totalPendingDepositAssets(), 0, "nothing pending");
         assertEq(vault.redeemReserves(), 0, "no reserves");
+    }
+
+    // ---------------------------------------------------------------------
+    // Batch conversion
+    // ---------------------------------------------------------------------
+
+    function testBatchFulfillDepositsUsesConsistentRate() public {
+        _seedShares(alice, 1_000 * ONE);
+
+        uint256 bobAssets = 500 * ONE;
+        uint256 managerAssets = 250 * ONE;
+        vm.prank(bob);
+        vault.requestDeposit(bobAssets, bob, bob);
+        vm.prank(manager);
+        vault.requestDeposit(managerAssets, manager, manager);
+
+        uint256 expectedBob = vault.convertToShares(bobAssets);
+        uint256 expectedManager = vault.convertToShares(managerAssets);
+
+        address[] memory batch = new address[](2);
+        batch[0] = bob;
+        batch[1] = manager;
+        vm.prank(manager);
+        vault.fulfillDeposits(batch);
+
+        assertEq(vault.claimableDepositShares(bob), expectedBob, "first conversion exact");
+        assertApproxEqAbs(vault.claimableDepositShares(manager), expectedManager, 1, "rate stays constant");
+        assertEq(
+            vault.claimableDepositShares(bob) + vault.claimableDepositShares(manager),
+            vault.totalSupply() - vault.balanceOf(alice),
+            "supply reconciles"
+        );
+    }
+
+    function testBatchFulfillRedeemsUsesConsistentRate() public {
+        uint256 aliceShares = _seedShares(alice, 1_000 * ONE);
+        uint256 bobShares = _seedShares(bob, 500 * ONE);
+
+        vm.prank(alice);
+        vault.requestRedeem(aliceShares, alice, alice);
+        vm.prank(bob);
+        vault.requestRedeem(bobShares, bob, bob);
+
+        uint256 expectedAlice = vault.convertToAssets(aliceShares);
+        uint256 expectedBob = vault.convertToAssets(bobShares);
+
+        address[] memory batch = new address[](2);
+        batch[0] = alice;
+        batch[1] = bob;
+        vm.prank(manager);
+        vault.fulfillRedeems(batch);
+
+        assertEq(vault.claimableRedeemAssets(alice), expectedAlice, "first conversion exact");
+        assertApproxEqAbs(vault.claimableRedeemAssets(bob), expectedBob, 1, "rate stays constant");
+        assertEq(
+            vault.redeemReserves(),
+            vault.claimableRedeemAssets(alice) + vault.claimableRedeemAssets(bob),
+            "reserves reconcile"
+        );
+
+        uint256 aliceClaim = vault.claimableRedeemShares(alice);
+        uint256 bobClaim = vault.claimableRedeemShares(bob);
+        vm.prank(alice);
+        vault.redeem(aliceClaim, alice, alice);
+        vm.prank(bob);
+        vault.redeem(bobClaim, bob, bob);
+        assertEq(vault.redeemReserves(), 0, "all reserves paid");
     }
 
     // ---------------------------------------------------------------------
