@@ -285,6 +285,51 @@ forge script script/Deploy.s.sol:Deploy \
 
 ---
 
+## Local end-to-end demo
+
+One command spins up a throwaway Anvil chain, deploys a mock ERC-20 and the vault, then runs the
+complete lifecycle and verifies the resulting state on-chain:
+
+```bash
+export PATH="$HOME/.foundry/bin:$PATH"
+./script/demo.sh
+```
+
+Sample run:
+
+```text
+=== Async ERC-7540 vault ===
+asset decimals / share decimals: 18 21
+--- Phase 1: async deposit ---
+asset balance before deposit: 1000000
+requested deposit:           100000 mUSD
+pending deposit:             100000 mUSD
+claimable before fulfill:    0 mUSD
+claimable after fulfill:     100000 mUSD
+claimable shares:            100000
+claimed shares:              100000
+share balance after claim:   100000
+vault totalAssets:           100000 mUSD
+--- Phase 2: manager reports yield ---
+yield reported:              10000 mUSD
+vault totalAssets after yield: 110000 mUSD
+--- Phase 3: async redeem ---
+requested redeem (shares):   50000
+claimable redeem (shares):   50000
+assets received on redeem:   54999 mUSD
+asset balance after redeem:  954999 mUSD
+remaining share balance:     50000
+remaining vault totalAssets: 55000 mUSD
+```
+
+`54999` is integer division of 54,999.999… mUSD: the one-wei shortfall is the ERC-4626
+virtual-share offset (`_decimalsOffset = 3`) that makes donation/inflation attacks uneconomical.
+The driver starts and stops Anvil itself and uses Anvil's publicly known account #0, so no keys
+or funds are needed. Narration lives in `script/LocalDemo.s.sol`; `script/demo.sh` re-queries the
+deployed vault with `cast` to confirm the final balances.
+
+---
+
 ## Security notes & limitations
 
 - **Manager trust.** The manager chooses *when* to fulfill and *at what exchange rate*
@@ -319,5 +364,8 @@ erc7540-async-vault/
 │   ├── VaultInvariant.t.sol
 │   └── mocks/MockERC20.sol
 └── script/
-    └── Deploy.s.sol
+    ├── Deploy.s.sol
+    ├── DeployTestnet.s.sol
+    ├── LocalDemo.s.sol
+    └── demo.sh
 ```
