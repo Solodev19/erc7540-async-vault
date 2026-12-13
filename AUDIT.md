@@ -47,6 +47,7 @@ instance. Status is **Fixed** unless stated otherwise.
 | V-3 | Low | Ceil/floor rounding could strand one side of a claim ledger | Fixed |
 | V-4 | Low | Unfulfilled requests had no escape hatch (assets/shares could lock) | Fixed |
 | V-5 | Info | Missing zero-address checks on claim receivers | Fixed |
+| V-6 | Medium | A loss larger than NAV underflowed `totalAssets()` and reverted fulfillments | Fixed |
 | H-1 | Medium | Extreme price observation could overflow the EWMA blend and brick a pool | Fixed |
 | H-2 | Low | Unbounded volatility multiplier could make `mulDiv` revert | Fixed |
 | H-3 | Low | Hook would silently be ineffective on a static-fee pool | Fixed |
@@ -163,6 +164,55 @@ of relying on the asset token to reject it.
 
 ---
 
+### V-6 — Loss larger than NAV could panic `totalAssets()` (Medium, fixed)
+
+Reported after publication. `totalAssets()` used a checked subtraction:
+
+```solidity
+return underlying.balanceOf(address(this)) - totalPendingDepositAssets - redeemReserves;
+```
+
+A loss that made the balance smaller than pending deposits + redemption reserves underflowed
+with panic `0x11`. Because `_convertToShares` and `_convertToAssets` call `totalAssets()`,
+both `fulfillDeposits` and `fulfillRedeems` reverted for as long as the deficit existed. The
+view also violated ERC-4626's requirement that `totalAssets()` not revert.
+
+Losses smaller than NAV were already handled correctly: they simply reduce the share price.
+The failure required a loss larger than NAV, which needs a lossy or rebasing asset because
+this reference keeps assets idle. The vault was also not permanently bricked: pending
+deposits stayed cancellable and `reportYield` could recapitalize it. The panic was still an
+unacceptable failure mode because it was silent and blocked normal operation.
+
+Fix: floor NAV at zero and expose the deficit.
+
+```solidity
+function totalAssets() public view override returns (uint256) {
+    uint256 liabilities = totalPendingDepositAssets + redeemReserves;
+    uint256 balance = underlying.balanceOf(address(this));
+    return balance > liabilities ? balance - liabilities : 0;
+}
+
+function navShortfall() public view returns (uint256) {
+    uint256 liabilities = totalPendingDepositAssets + redeemReserves;
+    uint256 balance = underlying.balanceOf(address(this));
+    return liabilities > balance ? liabilities - balance : 0;
+}
+```
+
+While a shortfall exists, shares are worth zero. `fulfillRedeems` converts pending shares to
+zero assets and leaves them pending, so they remain cancellable. `fulfillDeposits` still
+works and acts as a recapitalization. `reportYield` restores NAV.
+
+An insolvency is inherently lossy: claims against already-reserved redemptions can still fail
+if the reserve itself is undercollateralized. That is documented under residual risks.
+
+**Tests:** `testLossAboveNavFloorsNavAndReportsShortfall`,
+`testLossBelowNavSimplyReducesNav`, `testFuzzTotalAssetsNeverReverts` (256 runs),
+`testFulfillmentsDoNotPanicAfterLossAboveNav`,
+`testPendingDepositRemainsCancellableDuringShortfall`, `testRecapitalizationRestoresNav`.
+
+---
+
 ### H-1 — Extreme price observation could brick a pool (Medium, fixed)
 
 **Before**
@@ -246,11 +296,12 @@ Coverage includes: CREATE2 flag validation, PoolManager-only guards, EWMA update
 fee clamping, per-pool isolation, admin bounds, static-fee rejection, and extreme-price
 overflow resistance against a mock manager.
 
-### ERC-7540 async vault — **29 passing, 0 failing**
+### ERC-7540 async vault — **35 passing, 0 failing**
 
 ```text
 test/AsyncERC7540Vault.t.sol     17 passed
 test/VaultHardening.t.sol        11 passed (incl. 2 fuzz tests × 256 runs)
+test/VaultInsolvency.t.sol        6 passed (incl. 1 fuzz test × 256 runs)
 test/VaultInvariant.t.sol         1 invariant suite
 ```
 
@@ -266,7 +317,9 @@ handler reverts** and checks:
 | `invariant_supplyCoversEscrow` | `totalSupply >= balanceOf(vault)` |
 
 The handler exercises deposits, cancels, fulfillments, partial claims by assets and shares,
-redemptions, and yield reporting in random order.
+redemptions, and yield reporting in random order. It only performs solvent operations;
+external losses that push the vault below its liabilities are covered by
+`test/VaultInsolvency.t.sol` and its 256-run fuzz test.
 
 ### Reproduce
 
@@ -299,7 +352,9 @@ These are **design properties**, not bugs, and are documented in the project REA
 - **Yield is manager-reported.** `reportYield` credits the actual tokens received; there is no
   oracle to verify that the reported yield is economically real.
 - **Rebasing / blacklisting tokens.** Solvency relies on `balanceOf` behaving monotonically.
-  Rebasing-down or blacklisting assets can break the accounting assumptions.
+  A rebasing-down or slashed token can still make the vault insolvent. NAV now floors at zero
+  and `navShortfall()` reports the deficit, but already-reserved redemptions and pending
+  deposits may be undercollateralized and settle first-come-first-served.
 
 **Uniswap v4 hook**
 
@@ -329,7 +384,9 @@ These are **design properties**, not bugs, and are documented in the project REA
 | Vault | Claim rounding promotes partial claims so ledgers clear together |
 | Vault | Added `cancelDepositRequest` / `cancelRedeemRequest` + events |
 | Vault | Added receiver zero-address checks; `nonReentrant` ordered first |
+| Vault | `totalAssets()` floors at zero after a loss; added `navShortfall()` |
 | Vault | Added hardening tests + stateful invariant suite |
+| Vault | Added loss/insolvency regression suite |
 | Hook | Saturating, overflow-safe EWMA blend |
 | Hook | Bounded volatility multiplier (`MAX_VOLATILITY_MULTIPLIER`) |
 | Hook | Reject non-dynamic-fee pools at initialization |

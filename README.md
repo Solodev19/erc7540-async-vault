@@ -73,8 +73,16 @@ those shares.
 `totalAssets()` is therefore:
 
 ```solidity
-underlying.balanceOf(address(this)) - totalPendingDepositAssets - redeemReserves
+uint256 liabilities = totalPendingDepositAssets + redeemReserves;
+return balance > liabilities ? balance - liabilities : 0;
 ```
+
+The zero floor matters. A loss larger than NAV (a rebasing-down token, a token-level slash)
+would make a checked subtraction panic with `0x11`, which also made `fulfillDeposits` and
+`fulfillRedeems` revert. NAV now floors at zero and `navShortfall()` reports the uncovered
+deficit. While a shortfall exists, shares are worth zero, redemptions convert to zero and
+stay cancellable, and a `reportYield` recapitalization restores NAV. A loss smaller than NAV
+is simply reflected in a lower share price.
 
 A small virtual-share offset (`_decimalsOffset() = 3`) makes donation / inflation attacks
 uneconomical.
@@ -149,6 +157,7 @@ function isOperator(address controller, address operator) external view returns 
 
 ```solidity
 function totalAssets() public view returns (uint256);
+function navShortfall() public view returns (uint256);                  // 0 unless insolvent
 function maxDeposit(address receiver) public view returns (uint256);   // claimable deposits
 function maxMint(address receiver) public view returns (uint256);      // claimable shares
 function maxWithdraw(address controller) public view returns (uint256);// claimable assets
@@ -229,8 +238,9 @@ Result on the reference environment:
 ```text
 Ran 17 tests for test/AsyncERC7540Vault.t.sol
 Ran 11 tests for test/VaultHardening.t.sol
+Ran  6 tests for test/VaultInsolvency.t.sol
 Ran  1 invariant suite (100 runs × 50 calls)
-29 passing; 0 failed; 0 skipped
+35 passing; 0 failed; 0 skipped
 ```
 
 Coverage highlights:
@@ -255,6 +265,9 @@ The hardening suite adds:
 - batch fulfillment skipping dust without reverting, with the dust later reclaimed;
 - fee-on-transfer accounting for both deposits and reported yield;
 - 256-run fuzz tests of partial deposit and redeem claims proving both ledgers always clear;
+- a loss suite proving `totalAssets()` never panics for any balance, that NAV floors at zero,
+  that `navShortfall()` reports the deficit, that fulfillments keep working, that pending
+  deposits stay cancellable, and that `reportYield` recapitalizes the vault;
 - a stateful invariant suite (100 runs × 50 calls per run) asserting solvency, global/per-actor
   pending and reserve reconciliation, and that the vault's escrowed share balance is exact.
 
@@ -361,6 +374,7 @@ erc7540-async-vault/
 ├── test/
 │   ├── AsyncERC7540Vault.t.sol
 │   ├── VaultHardening.t.sol
+│   ├── VaultInsolvency.t.sol
 │   ├── VaultInvariant.t.sol
 │   └── mocks/MockERC20.sol
 └── script/

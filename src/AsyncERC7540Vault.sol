@@ -421,8 +421,27 @@ contract AsyncERC7540Vault is ERC4626, Ownable, ReentrancyGuard {
 
     /// @dev Pending deposit assets are not yet part of the vault's NAV.
     ///      Assets reserved for fulfilled redemptions are liabilities, not NAV.
+    ///      If an external loss makes the balance smaller than the sum of both liabilities,
+    ///      NAV is floored at zero instead of underflowing. ERC-4626 requires
+    ///      `totalAssets()` not to revert, and a checked subtraction would otherwise panic
+    ///      (0x11) and block every fulfillment. The uncovered deficit is reported by
+    ///      `navShortfall()`.
     function totalAssets() public view override returns (uint256) {
-        return underlying.balanceOf(address(this)) - totalPendingDepositAssets - redeemReserves;
+        uint256 balance = underlying.balanceOf(address(this));
+        uint256 liabilities = totalPendingDepositAssets + redeemReserves;
+        return balance > liabilities ? balance - liabilities : 0;
+    }
+
+    /// @notice Amount by which pending deposits + redemption reserves exceed the vault's
+    ///         asset balance. Zero while the vault is solvent.
+    /// @dev A non-zero value means the vault has suffered a loss larger than its NAV (for
+    ///      example a rebasing-down token). Shares are then worth zero, redemptions convert
+    ///      to zero assets and stay cancellable, and the manager can restore solvency with
+    ///      `reportYield`.
+    function navShortfall() public view returns (uint256) {
+        uint256 balance = underlying.balanceOf(address(this));
+        uint256 liabilities = totalPendingDepositAssets + redeemReserves;
+        return liabilities > balance ? liabilities - balance : 0;
     }
 
     function maxDeposit(address receiver) public view override returns (uint256) {
