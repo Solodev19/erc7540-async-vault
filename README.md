@@ -74,6 +74,7 @@ those shares.
 
 ```solidity
 uint256 liabilities = totalPendingDepositAssets + redeemReserves;
+uint256 balance = underlying.balanceOf(address(this));
 return balance > liabilities ? balance - liabilities : 0;
 ```
 
